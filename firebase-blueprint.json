@@ -1,0 +1,306 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User account profile linked to Firebase Auth UID with multi-authority RBAC",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth user UID", "maxLength": 128 },
+        "email": { "type": "string", "description": "User email address", "maxLength": 256 },
+        "displayName": { "type": "string", "description": "User full name", "maxLength": 120 },
+        "role": {
+          "type": "string",
+          "description": "Primary access control role",
+          "enum": ["super_admin", "institution_admin", "registrar", "teacher", "student", "parent", "finance_officer"]
+        },
+        "authorities": { "type": "array", "description": "Assigned authority badges (admin, teacher, staff)" },
+        "institutionId": { "type": "string", "description": "Campus institution identifier", "maxLength": 64 },
+        "institutionName": { "type": "string", "description": "Campus institution name", "maxLength": 150 },
+        "studentId": { "type": "string", "description": "Linked student record ID", "maxLength": 64 },
+        "studentRollId": { "type": "string", "description": "Student unique roll ID (e.g. STU-101)", "maxLength": 32 },
+        "linkedStudentIds": { "type": "array", "description": "Verified student record IDs linked to a parent account" },
+        "staffId": { "type": "string", "description": "Employee or staff record ID", "maxLength": 64 },
+        "loginId": { "type": "string", "description": "Unique login identifier", "maxLength": 32 },
+        "photoURL": { "type": "string", "description": "Profile picture URL", "maxLength": 1024 },
+        "createdAt": { "type": "string", "description": "Account registration timestamp", "maxLength": 64 },
+        "updatedAt": { "type": "string", "description": "Last profile update timestamp", "maxLength": 64 }
+      },
+      "required": ["uid", "email", "displayName", "role"]
+    },
+    "Institution": {
+      "title": "Institution",
+      "description": "School, College, or University campus organization",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Institution unique ID", "maxLength": 64 },
+        "name": { "type": "string", "description": "Campus full name", "maxLength": 150 },
+        "code": { "type": "string", "description": "Institutional code", "maxLength": 20 },
+        "type": { "type": "string", "description": "Campus level", "maxLength": 50 },
+        "currency": { "type": "string", "description": "Active billing currency (PKR)", "maxLength": 10 },
+        "createdAt": { "type": "string", "description": "Campus provisioning timestamp", "maxLength": 64 },
+        "createdBy": { "type": "string", "description": "Super Admin who provisioned the campus", "maxLength": 150 },
+        "provisioningMethod": { "type": "string", "description": "How the campus was created", "maxLength": 100 },
+        "subscriptionPlan": { "type": "string", "description": "Subscription tier or plan label", "maxLength": 60 },
+        "subscriptionMonthlyPrice": { "type": "number", "description": "Monthly campus subscription fee" },
+        "subscriptionStartDate": { "type": "string", "description": "Subscription start date YYYY-MM-DD", "maxLength": 32 },
+        "subscriptionExpiresAt": { "type": "string", "description": "Subscription expiry date YYYY-MM-DD", "maxLength": 32 },
+        "subscriptionLastExtendedAt": { "type": "string", "description": "Timestamp of last subscription extension", "maxLength": 64 },
+        "subscriptionLastExtendedBy": { "type": "string", "description": "Super Admin who last extended subscription", "maxLength": 150 }
+      },
+      "required": ["id", "name", "code"]
+    },
+    "Class": {
+      "title": "Class",
+      "description": "Academic class and configured sections with stream and subject books",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Class unique ID", "maxLength": 64 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 64 },
+        "name": { "type": "string", "description": "Class name (e.g. Class 8)", "maxLength": 60 },
+        "section": { "type": "string", "description": "Primary section code", "maxLength": 20 },
+        "classTeacherId": { "type": "string", "description": "Assigned Class In-Charge staff ID", "maxLength": 128 },
+        "classTeacherName": { "type": "string", "description": "Assigned Class In-Charge name", "maxLength": 120 },
+        "subjects": { "type": "array", "description": "Configured section subjects" },
+        "sections": { "type": "array", "description": "Section configurations with stream and books" }
+      },
+      "required": ["id", "institutionId", "name"]
+    },
+    "TimetableSlot": {
+      "title": "TimetableSlot",
+      "description": "Scheduled class period slot with conflict-aware room and teacher binding",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Timetable slot unique ID", "maxLength": 128 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 128 },
+        "day": { "type": "string", "enum": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] },
+        "startTime": { "type": "string", "description": "Start time HH:MM", "maxLength": 5 },
+        "endTime": { "type": "string", "description": "End time HH:MM", "maxLength": 5 },
+        "classId": { "type": "string", "description": "Class ID", "maxLength": 128 },
+        "className": { "type": "string", "description": "Class name", "maxLength": 80 },
+        "section": { "type": "string", "description": "Optional section code", "maxLength": 20 },
+        "subject": { "type": "string", "description": "Subject name", "maxLength": 120 },
+        "teacherId": { "type": "string", "description": "Assigned teacher ID", "maxLength": 128 },
+        "teacherName": { "type": "string", "description": "Assigned teacher name", "maxLength": 120 },
+        "room": { "type": "string", "description": "Room label", "maxLength": 60 }
+      },
+      "required": ["id", "institutionId", "day", "startTime", "endTime", "classId", "className", "subject", "teacherId", "teacherName", "room"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Enrolled student academic and admission record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Student unique record ID", "maxLength": 64 },
+        "rollId": { "type": "string", "description": "Student roll number (e.g. STU-101)", "maxLength": 32 },
+        "fullName": { "type": "string", "description": "Full student name", "maxLength": 120 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 64 },
+        "classId": { "type": "string", "description": "Enrolled class ID", "maxLength": 64 },
+        "className": { "type": "string", "description": "Enrolled class name", "maxLength": 50 },
+        "section": { "type": "string", "description": "Enrolled section", "maxLength": 20 },
+        "photoUrl": { "type": "string", "description": "Student profile picture URL", "maxLength": 1024 },
+        "enrollmentStatus": { "type": "string", "description": "Current status", "maxLength": 30 }
+      },
+      "required": ["id", "rollId", "fullName", "institutionId"]
+    },
+    "Staff": {
+      "title": "Staff",
+      "description": "Faculty and administrative staff record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Staff unique record ID", "maxLength": 64 },
+        "staffId": { "type": "string", "description": "Staff employee ID", "maxLength": 32 },
+        "fullName": { "type": "string", "description": "Staff full name", "maxLength": 120 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 64 },
+        "role": { "type": "string", "description": "Staff role", "maxLength": 50 }
+      },
+      "required": ["id", "fullName", "institutionId"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Student and Staff daily attendance record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Attendance record ID", "maxLength": 128 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["Student", "Staff"] },
+        "targetId": { "type": "string", "description": "Student or Staff ID", "maxLength": 128 },
+        "targetName": { "type": "string", "description": "Student or Staff name", "maxLength": 120 },
+        "classId": { "type": "string", "description": "Class ID for student attendance", "maxLength": 128 },
+        "date": { "type": "string", "description": "ISO date YYYY-MM-DD", "maxLength": 10 },
+        "status": { "type": "string", "enum": ["Present", "Absent", "Late", "Excused"] },
+        "recordedBy": { "type": "string", "description": "UID or name of recorder", "maxLength": 120 }
+      },
+      "required": ["institutionId", "targetType", "targetId", "targetName", "date", "status", "recordedBy"]
+    },
+    "Exam": {
+      "title": "Exam",
+      "description": "Scheduled single-subject test or All-Subjects bundle examination",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Exam unique ID", "maxLength": 128 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 128 },
+        "name": { "type": "string", "description": "Exam title", "maxLength": 150 },
+        "classId": { "type": "string", "description": "Target class ID", "maxLength": 128 },
+        "className": { "type": "string", "description": "Target class name", "maxLength": 60 },
+        "section": { "type": "string", "description": "Target section", "maxLength": 20 },
+        "subject": { "type": "string", "description": "Subject or All Subjects", "maxLength": 120 },
+        "maxMarks": { "type": "number", "description": "Maximum marks per book" },
+        "passingMarks": { "type": "number", "description": "Passing threshold marks" }
+      },
+      "required": ["id", "institutionId", "name", "className", "subject", "maxMarks"]
+    },
+    "ExamScore": {
+      "title": "ExamScore",
+      "description": "Student examination score for a subject or broadsheet book",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Score unique ID", "maxLength": 128 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 128 },
+        "examId": { "type": "string", "description": "Associated exam ID", "maxLength": 128 },
+        "studentId": { "type": "string", "description": "Student ID", "maxLength": 128 },
+        "rollId": { "type": "string", "description": "Student roll ID (e.g. STU-101)", "maxLength": 32 },
+        "subject": { "type": "string", "description": "Book or subject name", "maxLength": 100 },
+        "marksObtained": { "type": "number", "description": "Marks scored" },
+        "grade": { "type": "string", "description": "Computed letter grade", "maxLength": 10 }
+      },
+      "required": ["id", "examId", "studentId", "marksObtained"]
+    },
+    "ClassFeeStructure": {
+      "title": "ClassFeeStructure",
+      "description": "Per-class tuition fee structure and capped monthly late fine configuration",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Structure unique ID", "maxLength": 128 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 128 },
+        "classId": { "type": "string", "description": "Class ID", "maxLength": 128 },
+        "className": { "type": "string", "description": "Class name", "maxLength": 60 },
+        "monthlyTuitionFee": { "type": "number", "description": "Monthly tuition fee in PKR" }
+      },
+      "required": ["id", "classId", "className", "monthlyTuitionFee"]
+    },
+    "FeeInvoice": {
+      "title": "FeeInvoice",
+      "description": "Student fee challan and 12-month session billing ledger",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Invoice unique ID", "maxLength": 128 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 128 },
+        "invoiceNumber": { "type": "string", "description": "Challan reference (e.g. INV-2026-437)", "maxLength": 64 },
+        "studentId": { "type": "string", "description": "Student record ID", "maxLength": 128 },
+        "rollId": { "type": "string", "description": "Student roll ID (e.g. STU-101)", "maxLength": 32 },
+        "studentName": { "type": "string", "description": "Student full name", "maxLength": 120 },
+        "className": { "type": "string", "description": "Student class name", "maxLength": 60 },
+        "netAmount": { "type": "number", "description": "Net billed amount in PKR" },
+        "paidAmount": { "type": "number", "description": "Total paid amount in PKR" },
+        "status": { "type": "string", "enum": ["Paid", "Partial", "Pending", "Overdue"] }
+      },
+      "required": ["id", "institutionId", "invoiceNumber", "studentId", "rollId", "studentName", "status"]
+    },
+    "FeePayment": {
+      "title": "FeePayment",
+      "description": "Official tuition fee payment receipt",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Payment unique ID", "maxLength": 128 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 128 },
+        "receiptId": { "type": "string", "description": "Official receipt number (e.g. REC-2026-68573)", "maxLength": 64 },
+        "invoiceId": { "type": "string", "description": "Associated invoice ID", "maxLength": 128 },
+        "studentId": { "type": "string", "description": "Student record ID", "maxLength": 128 },
+        "rollId": { "type": "string", "description": "Student roll ID", "maxLength": 32 },
+        "studentName": { "type": "string", "description": "Student full name", "maxLength": 120 },
+        "amount": { "type": "number", "description": "Amount paid in PKR" },
+        "paymentMethod": { "type": "string", "description": "Payment channel", "maxLength": 40 },
+        "transactionDate": { "type": "string", "description": "Date of transaction", "maxLength": 40 }
+      },
+      "required": ["id", "receiptId", "invoiceId", "studentId", "amount", "paymentMethod", "transactionDate"]
+    },
+    "Notice": {
+      "title": "Notice",
+      "description": "Broadcast bulletin announcements and alerts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Notice unique ID", "maxLength": 64 },
+        "title": { "type": "string", "description": "Announcement title", "maxLength": 200 },
+        "content": { "type": "string", "description": "Body message of bulletin", "maxLength": 2000 },
+        "category": { "type": "string", "description": "Notice category", "maxLength": 50 },
+        "authorId": { "type": "string", "description": "UID of the publishing staff", "maxLength": 128 },
+        "institutionId": { "type": "string", "description": "Associated campus ID", "maxLength": 64 }
+      },
+      "required": ["id", "title", "content", "category"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only per-tenant system audit trail entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Audit log unique ID", "maxLength": 128 },
+        "institutionId": { "type": "string", "description": "Campus institution ID", "maxLength": 128 },
+        "timestamp": { "type": "string", "description": "ISO timestamp", "maxLength": 64 },
+        "role": { "type": "string", "description": "Initiator role", "maxLength": 40 },
+        "actionType": { "type": "string", "description": "Mutation action type", "maxLength": 40 },
+        "module": { "type": "string", "description": "Source EMS module", "maxLength": 80 },
+        "targetRecord": { "type": "string", "description": "Affected record identifier", "maxLength": 150 },
+        "details": { "type": "string", "description": "Audit summary details", "maxLength": 1000 }
+      },
+      "required": ["id", "institutionId", "timestamp", "role", "actionType", "module", "targetRecord", "details"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "User profiles storing name, email, campus, loginId, and RBAC authorities"
+    },
+    "/institutions/{institutionId}": {
+      "schema": "Institution",
+      "description": "Educational institutions configuration and metadata"
+    },
+    "/classes/{classId}": {
+      "schema": "Class",
+      "description": "Academic classes, section streams, Class In-Charge assignments, and subject books"
+    },
+    "/timetable/{slotId}": {
+      "schema": "TimetableSlot",
+      "description": "Weekly conflict-checked class timetable slots (Monday–Saturday)"
+    },
+    "/students/{studentId}": {
+      "schema": "Student",
+      "description": "Student admission files and personal profile records"
+    },
+    "/staff/{staffId}": {
+      "schema": "Staff",
+      "description": "Faculty and administrative staff directory"
+    },
+    "/attendance/{attendanceId}": {
+      "schema": "AttendanceRecord",
+      "description": "Daily student and staff attendance records"
+    },
+    "/exams/{examId}": {
+      "schema": "Exam",
+      "description": "Scheduled single-subject and All-Subjects bundle examinations"
+    },
+    "/examScores/{scoreId}": {
+      "schema": "ExamScore",
+      "description": "Student marks and broadsheet subject scores"
+    },
+    "/classFeeStructures/{structureId}": {
+      "schema": "ClassFeeStructure",
+      "description": "Per-class fee structures and capped monthly late fine configurations"
+    },
+    "/feeInvoices/{invoiceId}": {
+      "schema": "FeeInvoice",
+      "description": "Student fee challans, monthly breakdowns, and custom fee waivers"
+    },
+    "/feePayments/{paymentId}": {
+      "schema": "FeePayment",
+      "description": "Append-only verified tuition fee payment receipts"
+    },
+    "/auditLogs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Append-only immutable per-tenant audit trail"
+    },
+    "/notices/{noticeId}": {
+      "schema": "Notice",
+      "description": "Campus notices and community announcements"
+    }
+  }
+}

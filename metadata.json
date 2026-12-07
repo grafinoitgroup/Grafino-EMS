@@ -1,0 +1,6 @@
+{
+  "name": "Grafino EMS - Education Management System",
+  "description": "Commercial-grade interactive Education Management System for schools, colleges, and universities featuring multi-tenant administration, smart attendance, fee installment planners, conflict-aware timetables, student profiles, and audit trails.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

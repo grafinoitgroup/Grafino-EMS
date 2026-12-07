@@ -1,0 +1,915 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // 1. GLOBAL SAFETY NET: Default-deny all unmatched paths
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // 2. CORE SECURITY PRIMITIVES & IDENTITY HELPERS
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function hasRawCallerProfile() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getCallerData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Denies any non-super_admin caller whose /users/{uid}.status == 'deactivated'
+    function isCallerAccountActive() {
+      return hasRawCallerProfile() &&
+             (!('status' in getCallerData()) || getCallerData().status != 'deactivated');
+    }
+
+    function hasCallerProfile() {
+      return isCallerAccountActive();
+    }
+
+    function sameTenant(campusId) {
+      return campusId is string &&
+             campusId.size() > 0 &&
+             hasCallerProfile() &&
+             'institutionId' in getCallerData() &&
+             getCallerData().institutionId is string &&
+             getCallerData().institutionId == campusId;
+    }
+
+    function isInstitutionActive(campusId) {
+      return campusId is string &&
+             campusId.size() > 0 &&
+             exists(/databases/$(database)/documents/institutions/$(campusId)) &&
+             get(/databases/$(database)/documents/institutions/$(campusId)).data.status == 'active';
+    }
+
+    function isCallerInstitutionActive() {
+      return hasCallerProfile() &&
+             'institutionId' in getCallerData() &&
+             isInstitutionActive(getCallerData().institutionId);
+    }
+
+    function sameActiveTenant(campusId) {
+      return sameTenant(campusId) && isCallerInstitutionActive();
+    }
+
+    // Super Administrator check (Custom Claims + guarded verified email + immutable UID + profile role)
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        ('role' in request.auth.token && request.auth.token.role == 'super_admin') ||
+        ('superAdmin' in request.auth.token && request.auth.token.superAdmin == true) ||
+        request.auth.uid == 'E340GgABlDOPUzMmIuylwwTYZGL2' ||
+        ('email' in request.auth.token &&
+         'email_verified' in request.auth.token &&
+         request.auth.token.email == 'fkid.hnd11@gmail.com' &&
+         request.auth.token.email_verified == true) ||
+        (hasRawCallerProfile() && getCallerData().role == 'super_admin')
+      );
+    }
+
+    // Staff-only check: students and parents can NEVER hold or exercise admin/staff authority badges
+    function isStaffRole(role) {
+      return role in ['institution_admin', 'teacher', 'registrar', 'finance_officer'];
+    }
+
+    // Institutional Admin or staff with 'admin' authority badge (strictly staff roles only)
+    function hasAdminAuthority() {
+      return hasCallerProfile() &&
+             isStaffRole(getCallerData().role) && (
+        getCallerData().role == 'institution_admin' ||
+        ('authorities' in getCallerData() &&
+         getCallerData().authorities is list &&
+         getCallerData().authorities.size() <= 5 &&
+         'admin' in getCallerData().authorities)
+      );
+    }
+
+    // Financial Admin authority (Super Admin, Campus Admin, Finance Officer, or Registrar)
+    function hasFeeAdminAuthority(campusId) {
+      return isSignedIn() && (
+        isSuperAdmin() ||
+        (sameActiveTenant(campusId) &&
+         isStaffRole(getCallerData().role) &&
+         (
+           getCallerData().role in ['institution_admin', 'finance_officer', 'registrar'] ||
+           ('authorities' in getCallerData() &&
+            getCallerData().authorities is list &&
+            getCallerData().authorities.size() <= 5 &&
+            'admin' in getCallerData().authorities)
+         ))
+      );
+    }
+
+    // Campus-level Admin check
+    function isCampusAdmin(campusId) {
+      return isSignedIn() && (
+        isSuperAdmin() ||
+        (hasAdminAuthority() && sameActiveTenant(campusId))
+      );
+    }
+
+    // Active Faculty / Staff member in a specific active campus (excludes students & parents)
+    function isCampusStaffMember(campusId) {
+      return isSignedIn() && (
+        isSuperAdmin() ||
+        (sameActiveTenant(campusId) && isStaffRole(getCallerData().role))
+      );
+    }
+
+    // Strict Student/Parent ownership check scoped to active tenant institutionId (guards optional rollId)
+    function isTargetStudentRecord(campusId, studentIdVal, rollIdVal) {
+      return isSignedIn() &&
+             sameActiveTenant(campusId) && (
+        request.auth.uid == studentIdVal ||
+        (hasCallerProfile() &&
+         getCallerData().role in ['student', 'parent'] &&
+         (
+           ('studentId' in getCallerData() && getCallerData().studentId == studentIdVal) ||
+           (rollIdVal is string && rollIdVal.size() > 0 && 'studentRollId' in getCallerData() && getCallerData().studentRollId == rollIdVal) ||
+           ('linkedStudentIds' in getCallerData() &&
+            getCallerData().linkedStudentIds is list &&
+            getCallerData().linkedStudentIds.size() <= 10 &&
+            studentIdVal in getCallerData().linkedStudentIds)
+         ))
+      );
+    }
+
+    // Hardened Class In-Charge check: authorizes strictly by immutable uid/staffId + active institutionId (NEVER displayName)
+    function isClassInCharge(classId, campusId) {
+      return isSignedIn() &&
+             sameActiveTenant(campusId) &&
+             isStaffRole(getCallerData().role) &&
+             isValidId(classId) &&
+             exists(/databases/$(database)/documents/classes/$(classId)) &&
+             get(/databases/$(database)/documents/classes/$(classId)).data.institutionId == campusId &&
+             (
+               get(/databases/$(database)/documents/classes/$(classId)).data.classTeacherId == request.auth.uid ||
+               ('staffId' in getCallerData() &&
+                getCallerData().staffId is string &&
+                getCallerData().staffId.size() > 0 &&
+                get(/databases/$(database)/documents/classes/$(classId)).data.classTeacherId == getCallerData().staffId)
+             );
+    }
+
+    // Exam Class In-Charge check: binds score writes strictly to the exam's assigned Class In-Charge
+    function isExamClassInCharge(examId, campusId) {
+      return isValidId(examId) &&
+             exists(/databases/$(database)/documents/exams/$(examId)) &&
+             get(/databases/$(database)/documents/exams/$(examId)).data.institutionId == campusId &&
+             'classId' in get(/databases/$(database)/documents/exams/$(examId)).data &&
+             isClassInCharge(get(/databases/$(database)/documents/exams/$(examId)).data.classId, campusId);
+    }
+
+    // Teacher/Staff self-attendance check: can ONLY mark their own attendance as 'Present' in an active institution
+    function isSelfPresentStaffAttendance(data) {
+      return isSignedIn() &&
+             sameActiveTenant(data.institutionId) &&
+             isStaffRole(getCallerData().role) &&
+             data.targetType == 'Staff' &&
+             data.status == 'Present' &&
+             (
+               data.targetId == request.auth.uid ||
+               ('staffId' in getCallerData() && data.targetId == getCallerData().staffId)
+             );
+    }
+
+    // Safe optional equality helper for immutable fields that may be omitted
+    function optionalFieldUnchanged(field) {
+      return (!(field in existing()) && !(field in incoming())) ||
+             ((field in existing()) && (field in incoming()) && incoming()[field] == existing()[field]);
+    }
+
+    // =========================================================================
+    // 3. SCHEMA VALIDATION BLUEPRINTS (STRICT hasOnly WHITELISTS FOR ALL COLLECTIONS)
+    // =========================================================================
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role']) &&
+             data.keys().hasOnly([
+               'uid', 'email', 'displayName', 'role', 'status',
+               'institutionId', 'institutionName',
+               'studentId', 'studentRollId', 'linkedStudentIds',
+               'staffId', 'loginId', 'authorities', 'photoURL',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
+             data.email is string && data.email.size() <= 256 &&
+             data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 120 &&
+             data.role in ['super_admin', 'institution_admin', 'registrar', 'teacher', 'student', 'parent', 'finance_officer'] &&
+             (!('status' in data) || data.status in ['active', 'deactivated']) &&
+             (!('institutionId' in data) || (data.institutionId is string && data.institutionId.size() <= 128)) &&
+             (!('authorities' in data) || (data.authorities is list && data.authorities.size() <= 5 && data.authorities.hasOnly(['admin', 'teacher', 'staff']))) &&
+             (!('linkedStudentIds' in data) || (data.linkedStudentIds is list && data.linkedStudentIds.size() <= 10)) &&
+             (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1024));
+    }
+
+    function isValidInstitution(data) {
+      return data.keys().hasAll(['id', 'name', 'code', 'status']) &&
+             data.keys().hasOnly([
+               'id', 'name', 'code', 'type', 'curriculum',
+               'activeAcademicYear', 'activeTerm', 'currency',
+               'status', 'address', 'email', 'phone',
+               'logoUrl', 'principalName', 'principalPhone',
+               'tagline', 'website', 'affiliationCode',
+               'createdAt', 'createdBy', 'provisioningMethod',
+               'subscriptionPlan', 'subscriptionMonthlyPrice',
+               'subscriptionStartDate', 'subscriptionExpiresAt',
+               'subscriptionLastExtendedAt', 'subscriptionLastExtendedBy',
+               'totalStudents', 'totalStaff'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+             data.code is string && data.code.size() > 0 && data.code.size() <= 32 &&
+             data.status in ['active', 'deactivated'] &&
+             (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 350000)) &&
+             (!('principalName' in data) || (data.principalName is string && data.principalName.size() <= 120)) &&
+             (!('principalPhone' in data) || (data.principalPhone is string && data.principalPhone.size() <= 40)) &&
+             (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 200)) &&
+             (!('website' in data) || (data.website is string && data.website.size() <= 200)) &&
+             (!('affiliationCode' in data) || (data.affiliationCode is string && data.affiliationCode.size() <= 80)) &&
+             (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+             (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 150)) &&
+             (!('provisioningMethod' in data) || (data.provisioningMethod is string && data.provisioningMethod.size() <= 100)) &&
+             (!('subscriptionPlan' in data) || (data.subscriptionPlan is string && data.subscriptionPlan.size() <= 60)) &&
+             (!('subscriptionMonthlyPrice' in data) || (data.subscriptionMonthlyPrice is number && data.subscriptionMonthlyPrice >= 0 && data.subscriptionMonthlyPrice <= 100000000)) &&
+             (!('subscriptionStartDate' in data) || (data.subscriptionStartDate is string && data.subscriptionStartDate.size() <= 32)) &&
+             (!('subscriptionExpiresAt' in data) || (data.subscriptionExpiresAt is string && data.subscriptionExpiresAt.size() <= 32)) &&
+             (!('subscriptionLastExtendedAt' in data) || (data.subscriptionLastExtendedAt is string && data.subscriptionLastExtendedAt.size() <= 64)) &&
+             (!('subscriptionLastExtendedBy' in data) || (data.subscriptionLastExtendedBy is string && data.subscriptionLastExtendedBy.size() <= 150));
+    }
+
+    function isValidDocumentTemplate(data, institutionId) {
+      return data.keys().hasAll(['id', 'institutionId', 'name', 'category', 'pageSettings', 'elements', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly([
+               'id', 'institutionId', 'name', 'category', 'description',
+               'isDefault', 'pageSettings', 'elements',
+               'createdAt', 'updatedAt', 'updatedBy'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.institutionId == institutionId &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+             data.category in ['fee_challan', 'marksheet', 'student_id', 'admit_card', 'certificate'] &&
+             data.pageSettings is map &&
+             data.elements is list && data.elements.size() <= 120 &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             data.updatedAt is string && data.updatedAt.size() <= 64 &&
+             (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
+             (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 120));
+    }
+
+    function isValidSchoolHoliday(data, institutionId) {
+      return data.keys().hasAll(['id', 'institutionId', 'kind', 'title', 'category', 'startDate', 'endDate', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly([
+               'id', 'institutionId', 'kind', 'title', 'category',
+               'startDate', 'endDate', 'notes', 'createdAt', 'updatedAt', 'createdBy'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.institutionId == institutionId &&
+             data.kind in ['holiday', 'closure'] &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 160 &&
+             data.category is string && data.category.size() > 0 && data.category.size() <= 80 &&
+             data.startDate is string && data.startDate.size() == 10 &&
+             data.endDate is string && data.endDate.size() == 10 &&
+             data.endDate >= data.startDate &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             data.updatedAt is string && data.updatedAt.size() <= 64 &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 600)) &&
+             (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 120));
+    }
+
+    function isValidClassGroup(data) {
+      return data.keys().hasAll(['id', 'institutionId', 'name']) &&
+             data.keys().hasOnly([
+               'id', 'institutionId', 'name', 'program', 'room',
+               'capacity', 'classTeacherId', 'classTeacherName',
+               'subjects', 'sections'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 80 &&
+             (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 40)) &&
+             (!('sections' in data) || (data.sections is list && data.sections.size() <= 30));
+    }
+
+    function isValidTimetableSlot(data) {
+      return data.keys().hasAll(['id', 'institutionId', 'day', 'startTime', 'endTime', 'classId', 'className', 'subject', 'teacherId', 'teacherName', 'room']) &&
+             data.keys().hasOnly(['id', 'institutionId', 'day', 'startTime', 'endTime', 'classId', 'className', 'section', 'subject', 'teacherId', 'teacherName', 'room']) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.day in ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] &&
+             data.startTime is string && data.startTime.size() == 5 &&
+             data.endTime is string && data.endTime.size() == 5 &&
+             data.classId is string && data.classId.size() > 0 && data.classId.size() <= 128 &&
+             data.className is string && data.className.size() > 0 && data.className.size() <= 80 &&
+             data.subject is string && data.subject.size() > 0 && data.subject.size() <= 120 &&
+             data.teacherId is string && data.teacherId.size() <= 128 &&
+             data.teacherName is string && data.teacherName.size() <= 120 &&
+             data.room is string && data.room.size() > 0 && data.room.size() <= 60;
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll(['id', 'rollId', 'fullName', 'institutionId', 'enrollmentStatus']) &&
+             data.keys().hasOnly([
+               'id', 'rollId', 'fullName', 'institutionId', 'classId', 'className',
+               'section', 'classTeacherName', 'gender', 'dob', 'bloodGroup',
+               'address', 'enrollmentDate', 'enrollmentStatus', 'avatar', 'photoUrl',
+               'guardian', 'documents', 'academicHistory'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.rollId is string && data.rollId.size() > 0 && data.rollId.size() <= 32 &&
+             data.fullName is string && data.fullName.size() > 0 && data.fullName.size() <= 120 &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.enrollmentStatus in ['Active', 'Archived', 'Suspended'] &&
+             (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 350000)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 350000));
+    }
+
+    function isValidStaff(data) {
+      return data.keys().hasAll(['id', 'staffId', 'fullName', 'institutionId', 'roleType']) &&
+             data.keys().hasOnly([
+               'id', 'staffId', 'loginId', 'accountRole', 'authorities',
+               'inChargeClassNames', 'fullName', 'institutionId', 'roleType',
+               'designation', 'department', 'email', 'phone', 'qualification',
+               'employmentStatus', 'joiningDate', 'assignedClasses', 'assignedSubjects',
+               'weeklyPeriods', 'workSchedule', 'avatar'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.staffId is string && data.staffId.size() > 0 && data.staffId.size() <= 64 &&
+             data.fullName is string && data.fullName.size() > 0 && data.fullName.size() <= 120 &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.roleType in ['Teaching', 'Administrative'] &&
+             (!('authorities' in data) || (data.authorities is list && data.authorities.size() <= 5 && data.authorities.hasOnly(['admin', 'teacher', 'staff'])));
+    }
+
+    function isValidAttendanceRecord(data) {
+      return data.keys().hasAll(['institutionId', 'targetType', 'targetId', 'targetName', 'date', 'status', 'recordedBy']) &&
+             data.keys().hasOnly(['id', 'institutionId', 'targetType', 'targetId', 'targetName', 'classId', 'date', 'status', 'note', 'recordedBy', 'recordedAt']) &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.targetType in ['Student', 'Staff'] &&
+             data.targetId is string && data.targetId.size() > 0 && data.targetId.size() <= 128 &&
+             data.targetName is string && data.targetName.size() > 0 && data.targetName.size() <= 120 &&
+             data.date is string && data.date.size() == 10 &&
+             data.status in ['Present', 'Absent', 'Late', 'Excused'] &&
+             data.recordedBy is string && data.recordedBy.size() <= 120 &&
+             (!('classId' in data) || (data.classId is string && data.classId.size() <= 128));
+    }
+
+    function isValidExam(data) {
+      return data.keys().hasAll(['id', 'institutionId', 'name', 'classId', 'className', 'subject', 'maxMarks']) &&
+             data.keys().hasOnly([
+               'id', 'institutionId', 'name', 'type', 'academicPeriod',
+               'classId', 'className', 'section', 'subject', 'subjects',
+               'streamGroup', 'examScope', 'curriculumStream',
+               'maxMarks', 'examDate', 'passingMarks'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+             data.classId is string && data.classId.size() > 0 && data.classId.size() <= 128 &&
+             data.className is string && data.className.size() > 0 && data.className.size() <= 80 &&
+             data.subject is string && data.subject.size() > 0 && data.subject.size() <= 120 &&
+             data.maxMarks is number && data.maxMarks > 0 && data.maxMarks <= 1000 &&
+             (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 40));
+    }
+
+    function isValidExamScore(data) {
+      return data.keys().hasAll(['institutionId', 'examId', 'studentId', 'marksObtained']) &&
+             data.keys().hasOnly(['id', 'institutionId', 'examId', 'subject', 'studentId', 'studentName', 'rollId', 'attendance', 'marksObtained', 'remarks', 'grade', 'enteredAt', 'enteredBy']) &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.examId is string && data.examId.size() > 0 && data.examId.size() <= 128 &&
+             data.studentId is string && data.studentId.size() > 0 && data.studentId.size() <= 128 &&
+             data.marksObtained is number && data.marksObtained >= 0 && data.marksObtained <= 1000 &&
+             (!('subject' in data) || (data.subject is string && data.subject.size() <= 100)) &&
+             (!('remarks' in data) || (data.remarks is string && data.remarks.size() <= 500));
+    }
+
+    function isValidClassFeeStructure(data) {
+      return data.keys().hasAll(['id', 'institutionId', 'classId', 'className', 'monthlyTuitionFee']) &&
+             data.keys().hasOnly([
+               'id', 'institutionId', 'classId', 'className', 'billingMode',
+               'monthlyTuitionFee', 'labFee', 'examFee', 'otherFee', 'discount',
+               'monthlyTotal', 'annualTotal', 'installmentCount', 'specificDueDate',
+               'dueDayOfMonth', 'lateFineType', 'lateFineAmount',
+               'fineStartDay', 'fineEndDay', 'updatedAt'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.classId is string && data.classId.size() > 0 && data.classId.size() <= 128 &&
+             data.className is string && data.className.size() > 0 && data.className.size() <= 80 &&
+             data.monthlyTuitionFee is number && data.monthlyTuitionFee >= 0;
+    }
+
+    function isValidFeeInvoice(data) {
+      return data.keys().hasAll(['institutionId', 'invoiceNumber', 'studentId', 'rollId', 'studentName', 'status']) &&
+             data.keys().hasOnly([
+               'id', 'invoiceNumber', 'institutionId', 'studentId', 'studentName', 'rollId', 'className',
+               'category', 'billingMode', 'baseMonthlyAmount', 'monthlyAmount', 'monthlyBreakdown',
+               'totalAmount', 'discount', 'netAmount', 'paidAmount', 'dueDate', 'status',
+               'lateFineApplied', 'customFines', 'installments', 'academicPeriod',
+               'studentDiscountType', 'studentDiscountValue', 'studentDiscountScope', 'studentDiscountReason',
+               'waiveLateFine', 'waiveFullFee', 'waiverReason'
+             ]) &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.invoiceNumber is string && data.invoiceNumber.size() > 0 && data.invoiceNumber.size() <= 64 &&
+             data.studentId is string && data.studentId.size() > 0 && data.studentId.size() <= 128 &&
+             data.rollId is string && data.rollId.size() > 0 && data.rollId.size() <= 32 &&
+             data.studentName is string && data.studentName.size() > 0 && data.studentName.size() <= 120 &&
+             data.status in ['Paid', 'Partial', 'Pending', 'Overdue'] &&
+             (!('customFines' in data) || (data.customFines is list && data.customFines.size() <= 100));
+    }
+
+    function isValidFeePayment(data) {
+      return data.keys().hasAll(['institutionId', 'receiptId', 'invoiceId', 'studentId', 'amount', 'paymentMethod', 'transactionDate']) &&
+             data.keys().hasOnly([
+               'id', 'institutionId', 'receiptId', 'invoiceId', 'studentId', 'rollId', 'studentName',
+               'amount', 'paymentMethod', 'transactionDate', 'collectedBy', 'notes', 'billingMonth', 'installmentNumber'
+             ]) &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.receiptId is string && data.receiptId.size() > 0 && data.receiptId.size() <= 64 &&
+             data.invoiceId is string && data.invoiceId.size() > 0 && data.invoiceId.size() <= 128 &&
+             data.studentId is string && data.studentId.size() > 0 && data.studentId.size() <= 128 &&
+             data.amount is number && data.amount > 0 &&
+             data.paymentMethod is string && data.paymentMethod.size() <= 40 &&
+             data.transactionDate is string && data.transactionDate.size() <= 40;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'institutionId', 'timestamp', 'role', 'actionType', 'module', 'targetRecord', 'details']) &&
+             data.keys().hasOnly(['id', 'institutionId', 'timestamp', 'role', 'actionType', 'module', 'targetRecord', 'details']) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.timestamp is string && data.timestamp.size() <= 64 &&
+             data.role in ['super_admin', 'institution_admin', 'registrar', 'teacher', 'finance_officer'] &&
+             data.actionType in ['CREATE', 'UPDATE', 'DELETE', 'PAYMENT', 'ATTENDANCE', 'MARKS', 'ARCHIVE'] &&
+             data.module is string && data.module.size() <= 80 &&
+             data.targetRecord is string && data.targetRecord.size() <= 150 &&
+             data.details is string && data.details.size() <= 1000;
+    }
+
+    function isValidNotice(data) {
+      return data.keys().hasAll(['id', 'institutionId', 'title', 'content', 'category']) &&
+             data.keys().hasOnly([
+               'id', 'institutionId', 'title', 'content', 'category',
+               'targetAudience', 'publishedDate', 'author', 'authorId', 'isPinned'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.institutionId is string && data.institutionId.size() > 0 && data.institutionId.size() <= 128 &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+             data.content is string && data.content.size() > 0 && data.content.size() <= 4000 &&
+             data.category in ['Academic', 'Administrative', 'Event', 'Emergency'];
+    }
+
+    // =========================================================================
+    // 4. COLLECTION ACCESS RULES (STRICT MULTI-TENANT ISOLATION)
+    // =========================================================================
+
+    // User Profiles Collection: /users/{userId}
+    match /users/{userId} {
+      // Allow self-read (isOwner) so deactivated users can still resolve their profile & institution status cleanly
+      allow get: if isValidId(userId) && (
+        isOwner(userId) ||
+        isSuperAdmin() ||
+        (hasAdminAuthority() && 'institutionId' in resource.data && sameActiveTenant(resource.data.institutionId))
+      );
+
+      allow list: if isSignedIn() && (
+        isSuperAdmin() ||
+        (hasAdminAuthority() && 'institutionId' in resource.data && sameActiveTenant(resource.data.institutionId)) ||
+        (resource.data.uid == request.auth.uid &&
+         isCallerAccountActive() &&
+         (!('institutionId' in resource.data) || isCallerInstitutionActive()))
+      );
+
+      allow create: if isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().uid == userId && (
+        isSuperAdmin() ||
+        (hasAdminAuthority() &&
+         'institutionId' in incoming() &&
+         sameActiveTenant(incoming().institutionId) &&
+         incoming().role in ['institution_admin', 'teacher', 'registrar', 'finance_officer', 'student', 'parent'] &&
+         incoming().role != 'super_admin') ||
+        (hasCallerProfile() &&
+         getCallerData().role == 'registrar' &&
+         'institutionId' in incoming() &&
+         sameActiveTenant(incoming().institutionId) &&
+         incoming().role == 'student')
+      );
+
+      allow update: if isValidId(userId) && isValidUserProfile(incoming()) && (
+        isSuperAdmin() ||
+        // Campus admin managing OTHER users strictly within their own active tenant
+        (hasAdminAuthority() &&
+         !isOwner(userId) &&
+         'institutionId' in existing() &&
+         sameActiveTenant(existing().institutionId) &&
+         optionalFieldUnchanged('institutionId') &&
+         incoming().uid == existing().uid &&
+         existing().role != 'super_admin' &&
+         incoming().role in ['institution_admin', 'teacher', 'registrar', 'finance_officer', 'student', 'parent']) ||
+        // Self-profile update strictly restricted to non-privilege fields inside an active institution & active account
+        (isOwner(userId) &&
+         isCallerAccountActive() &&
+         (!('institutionId' in existing()) || isInstitutionActive(existing().institutionId)) &&
+         incoming().uid == existing().uid &&
+         incoming().role == existing().role &&
+         optionalFieldUnchanged('status') &&
+         optionalFieldUnchanged('institutionId') &&
+         optionalFieldUnchanged('authorities') &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']))
+      );
+
+      allow delete: if isValidId(userId) && (
+        isSuperAdmin() ||
+        (hasAdminAuthority() &&
+         !isOwner(userId) &&
+         existing().role != 'super_admin' &&
+         'institutionId' in existing() &&
+         sameActiveTenant(existing().institutionId))
+      );
+    }
+
+    // Institutions Collection: /institutions/{institutionId}
+    match /institutions/{institutionId} {
+      // Allow signed-in tenant members to read their own institution document so deactivation status can be detected immediately
+      allow get: if isValidId(institutionId) && isSignedIn() && (
+        isSuperAdmin() ||
+        sameTenant(institutionId)
+      );
+      allow list: if isSignedIn() && isSuperAdmin();
+      allow create: if isSuperAdmin() && isValidId(institutionId) && isValidInstitution(incoming());
+      allow update: if isValidId(institutionId) &&
+                       isValidInstitution(incoming()) &&
+                       incoming().id == existing().id && (
+        isSuperAdmin() ||
+        (
+          isCampusAdmin(institutionId) &&
+          incoming().status == existing().status &&
+          optionalFieldUnchanged('createdAt') &&
+          optionalFieldUnchanged('createdBy') &&
+          optionalFieldUnchanged('provisioningMethod') &&
+          optionalFieldUnchanged('subscriptionPlan') &&
+          optionalFieldUnchanged('subscriptionMonthlyPrice') &&
+          optionalFieldUnchanged('subscriptionStartDate') &&
+          optionalFieldUnchanged('subscriptionExpiresAt') &&
+          optionalFieldUnchanged('subscriptionLastExtendedAt') &&
+          optionalFieldUnchanged('subscriptionLastExtendedBy')
+        )
+      );
+      allow delete: if isSuperAdmin() && isValidId(institutionId);
+
+      // Institutional Document & PDF Templates Subcollection: /institutions/{institutionId}/documentTemplates/{templateId}
+      match /documentTemplates/{templateId} {
+        allow get, list: if isSignedIn() && (
+          isSuperAdmin() ||
+          isCampusStaffMember(institutionId)
+        );
+        allow create, update: if isValidId(templateId) &&
+                                 isValidDocumentTemplate(incoming(), institutionId) &&
+                                 incoming().id == templateId && (
+          isSuperAdmin() ||
+          isCampusAdmin(institutionId)
+        );
+        allow delete: if isValidId(templateId) && (
+          isSuperAdmin() ||
+          isCampusAdmin(institutionId)
+        );
+      }
+
+      // Official Holidays & Emergency School Closures Subcollection: /institutions/{institutionId}/schoolHolidays/{holidayId}
+      match /schoolHolidays/{holidayId} {
+        allow get, list: if isSignedIn() && (
+          isSuperAdmin() ||
+          sameActiveTenant(institutionId)
+        );
+        allow create, update: if isValidId(holidayId) &&
+                                 isValidSchoolHoliday(incoming(), institutionId) &&
+                                 incoming().id == holidayId && (
+          isSuperAdmin() ||
+          isCampusAdmin(institutionId)
+        );
+        allow delete: if isValidId(holidayId) && (
+          isSuperAdmin() ||
+          isCampusAdmin(institutionId)
+        );
+      }
+    }
+
+    // Classes & Academic Sections Collection: /classes/{classId}
+    match /classes/{classId} {
+      allow get, list: if isSignedIn() && (
+        isSuperAdmin() ||
+        sameActiveTenant(resource.data.institutionId)
+      );
+      allow create: if isValidId(classId) && isValidClassGroup(incoming()) && isCampusAdmin(incoming().institutionId);
+      allow update: if isValidId(classId) &&
+                       isValidClassGroup(incoming()) &&
+                       incoming().institutionId == existing().institutionId &&
+                       isCampusAdmin(existing().institutionId);
+      allow delete: if isValidId(classId) && isCampusAdmin(existing().institutionId);
+    }
+
+    // Timetable Slots Collection: /timetable/{slotId}
+    match /timetable/{slotId} {
+      allow get, list: if isSignedIn() && (
+        isSuperAdmin() ||
+        sameActiveTenant(resource.data.institutionId)
+      );
+      allow create: if isValidId(slotId) &&
+                       isValidTimetableSlot(incoming()) && (
+        isCampusAdmin(incoming().institutionId) ||
+        isClassInCharge(incoming().classId, incoming().institutionId)
+      );
+      allow update: if isValidId(slotId) &&
+                       isValidTimetableSlot(incoming()) &&
+                       incoming().institutionId == existing().institutionId &&
+                       incoming().classId == existing().classId && (
+        isCampusAdmin(existing().institutionId) ||
+        isClassInCharge(existing().classId, existing().institutionId)
+      );
+      allow delete: if isValidId(slotId) && (
+        isCampusAdmin(existing().institutionId) ||
+        isClassInCharge(existing().classId, existing().institutionId)
+      );
+    }
+
+    // Students Collection: /students/{studentId}
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && (
+        isSuperAdmin() ||
+        isCampusStaffMember(resource.data.institutionId) ||
+        isTargetStudentRecord(
+          resource.data.institutionId,
+          studentId,
+          'rollId' in resource.data ? resource.data.rollId : ''
+        )
+      );
+
+      allow list: if isSignedIn() && (
+        isSuperAdmin() ||
+        isCampusStaffMember(resource.data.institutionId) ||
+        isTargetStudentRecord(
+          resource.data.institutionId,
+          resource.data.id,
+          'rollId' in resource.data ? resource.data.rollId : ''
+        )
+      );
+
+      allow create: if isValidId(studentId) &&
+                       isValidStudent(incoming()) && (
+        isCampusAdmin(incoming().institutionId) ||
+        (hasCallerProfile() &&
+         getCallerData().role == 'registrar' &&
+         sameActiveTenant(incoming().institutionId))
+      );
+      allow update: if isValidId(studentId) &&
+                       isValidStudent(incoming()) &&
+                       incoming().institutionId == existing().institutionId && (
+        isCampusAdmin(existing().institutionId) ||
+        (hasCallerProfile() &&
+         getCallerData().role == 'registrar' &&
+         sameActiveTenant(existing().institutionId))
+      );
+      allow delete: if isValidId(studentId) && isCampusAdmin(existing().institutionId);
+    }
+
+    // Staff Directory Collection: /staff/{staffId}
+    match /staff/{staffId} {
+      allow get, list: if isSignedIn() && isCampusStaffMember(resource.data.institutionId);
+      allow create: if isValidId(staffId) && isValidStaff(incoming()) && isCampusAdmin(incoming().institutionId);
+      allow update: if isValidId(staffId) &&
+                       isValidStaff(incoming()) &&
+                       incoming().institutionId == existing().institutionId &&
+                       isCampusAdmin(existing().institutionId);
+      allow delete: if isValidId(staffId) && isCampusAdmin(existing().institutionId);
+    }
+
+    // Smart Attendance Collection: /attendance/{attendanceId}
+    match /attendance/{attendanceId} {
+      allow get, list: if isSignedIn() && (
+        isCampusStaffMember(resource.data.institutionId) ||
+        (resource.data.targetType == 'Student' &&
+         isTargetStudentRecord(resource.data.institutionId, resource.data.targetId, resource.data.targetId))
+      );
+
+      allow create: if isValidId(attendanceId) && isValidAttendanceRecord(incoming()) && (
+        (incoming().targetType == 'Student' &&
+         (isCampusAdmin(incoming().institutionId) ||
+          ('classId' in incoming() && isClassInCharge(incoming().classId, incoming().institutionId)))) ||
+        (incoming().targetType == 'Staff' &&
+         isCampusAdmin(incoming().institutionId)) ||
+        isSelfPresentStaffAttendance(incoming())
+      );
+
+      // Lock classId immutable on update and authorize strictly against existing().classId
+      allow update: if isValidId(attendanceId) && isValidAttendanceRecord(incoming()) &&
+                       incoming().institutionId == existing().institutionId &&
+                       incoming().targetType == existing().targetType &&
+                       incoming().targetId == existing().targetId &&
+                       optionalFieldUnchanged('classId') && (
+        (existing().targetType == 'Student' &&
+         (isCampusAdmin(existing().institutionId) ||
+          ('classId' in existing() && isClassInCharge(existing().classId, existing().institutionId)))) ||
+        (existing().targetType == 'Staff' &&
+         isCampusAdmin(existing().institutionId)) ||
+        (isSelfPresentStaffAttendance(incoming()) && existing().status == 'Present')
+      );
+
+      allow delete: if isValidId(attendanceId) && (
+        isSuperAdmin() ||
+        isCampusAdmin(existing().institutionId) ||
+        (existing().targetType == 'Student' &&
+         'classId' in existing() &&
+         isClassInCharge(existing().classId, existing().institutionId))
+      );
+    }
+
+    // Scheduled Examinations Collection: /exams/{examId}
+    match /exams/{examId} {
+      allow get, list: if isSignedIn() && (
+        isSuperAdmin() ||
+        sameActiveTenant(resource.data.institutionId)
+      );
+
+      allow create: if isValidId(examId) && isValidExam(incoming()) && (
+        isCampusAdmin(incoming().institutionId) ||
+        isClassInCharge(incoming().classId, incoming().institutionId)
+      );
+
+      allow update: if isValidId(examId) &&
+                       isValidExam(incoming()) &&
+                       incoming().institutionId == existing().institutionId &&
+                       incoming().classId == existing().classId && (
+        isCampusAdmin(existing().institutionId) ||
+        isClassInCharge(existing().classId, existing().institutionId)
+      );
+
+      allow delete: if isValidId(examId) && (
+        isSuperAdmin() ||
+        isCampusAdmin(existing().institutionId) ||
+        ('classId' in existing() && isClassInCharge(existing().classId, existing().institutionId))
+      );
+    }
+
+    // Examination Scores & Master Broadsheet Marks: /examScores/{scoreId}
+    // Strictly restricted to Super Admin, Campus Admin, or the Exam's assigned Class In-Charge
+    match /examScores/{scoreId} {
+      allow get, list: if isSignedIn() && (
+        isSuperAdmin() ||
+        isCampusStaffMember(resource.data.institutionId) ||
+        isTargetStudentRecord(
+          resource.data.institutionId,
+          resource.data.studentId,
+          'rollId' in resource.data ? resource.data.rollId : ''
+        )
+      );
+
+      allow create: if isValidId(scoreId) && isValidExamScore(incoming()) && (
+        isSuperAdmin() ||
+        isCampusAdmin(incoming().institutionId) ||
+        isExamClassInCharge(incoming().examId, incoming().institutionId)
+      );
+
+      allow update: if isValidId(scoreId) && isValidExamScore(incoming()) &&
+                       incoming().institutionId == existing().institutionId &&
+                       incoming().examId == existing().examId &&
+                       incoming().studentId == existing().studentId && (
+        isSuperAdmin() ||
+        isCampusAdmin(existing().institutionId) ||
+        isExamClassInCharge(existing().examId, existing().institutionId)
+      );
+
+      allow delete: if isValidId(scoreId) && (
+        isSuperAdmin() ||
+        isCampusAdmin(existing().institutionId) ||
+        isExamClassInCharge(existing().examId, existing().institutionId)
+      );
+    }
+
+    // Class Fee Structures Collection: /classFeeStructures/{structureId}
+    match /classFeeStructures/{structureId} {
+      allow get, list: if isSignedIn() && isCampusStaffMember(resource.data.institutionId);
+      allow create: if isValidId(structureId) && isValidClassFeeStructure(incoming()) && hasFeeAdminAuthority(incoming().institutionId);
+      allow update: if isValidId(structureId) &&
+                       isValidClassFeeStructure(incoming()) &&
+                       incoming().institutionId == existing().institutionId &&
+                       hasFeeAdminAuthority(existing().institutionId);
+      allow delete: if isValidId(structureId) && hasFeeAdminAuthority(existing().institutionId);
+    }
+
+    // Student Fee Invoices & Challans: /feeInvoices/{invoiceId}
+    match /feeInvoices/{invoiceId} {
+      allow get, list: if isSignedIn() && (
+        hasFeeAdminAuthority(resource.data.institutionId) ||
+        isTargetStudentRecord(
+          resource.data.institutionId,
+          resource.data.studentId,
+          'rollId' in resource.data ? resource.data.rollId : ''
+        )
+      );
+
+      allow create: if isValidId(invoiceId) && isValidFeeInvoice(incoming()) &&
+                       hasFeeAdminAuthority(incoming().institutionId);
+
+      allow update: if isValidId(invoiceId) && isValidFeeInvoice(incoming()) &&
+                       incoming().institutionId == existing().institutionId &&
+                       incoming().studentId == existing().studentId &&
+                       hasFeeAdminAuthority(existing().institutionId);
+
+      allow delete: if isValidId(invoiceId) && (
+        isSuperAdmin() ||
+        isCampusAdmin(existing().institutionId) ||
+        hasFeeAdminAuthority(existing().institutionId)
+      );
+    }
+
+    // Official Fee Payment Receipts: /feePayments/{paymentId}
+    // Strictly append-only immutable financial receipts (no edits or deletions)
+    match /feePayments/{paymentId} {
+      allow get, list: if isSignedIn() && (
+        hasFeeAdminAuthority(resource.data.institutionId) ||
+        isTargetStudentRecord(
+          resource.data.institutionId,
+          resource.data.studentId,
+          'rollId' in resource.data ? resource.data.rollId : ''
+        )
+      );
+
+      allow create: if isValidId(paymentId) && isValidFeePayment(incoming()) &&
+                       hasFeeAdminAuthority(incoming().institutionId);
+
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Immutable System Audit Logs: /auditLogs/{logId}
+    // Strictly append-only and restricted to verified staff/admins matching their actual caller role
+    match /auditLogs/{logId} {
+      allow get, list: if isSignedIn() && (
+        isSuperAdmin() ||
+        (hasAdminAuthority() && sameActiveTenant(resource.data.institutionId))
+      );
+
+      allow create: if isValidId(logId) && isValidAuditLog(incoming()) && (
+        isSuperAdmin() ||
+        (isCampusStaffMember(incoming().institutionId) &&
+         hasCallerProfile() &&
+         incoming().role == getCallerData().role)
+      );
+
+      allow update, delete: if false;
+    }
+
+    // Bulletins & Notices: /notices/{noticeId}
+    match /notices/{noticeId} {
+      allow get, list: if isSignedIn() && (
+        isSuperAdmin() ||
+        sameActiveTenant(resource.data.institutionId)
+      );
+      allow create: if isSignedIn() && isValidId(noticeId) &&
+                       isValidNotice(incoming()) &&
+                       isCampusAdmin(incoming().institutionId);
+      allow update: if isSignedIn() && isValidId(noticeId) &&
+                       isValidNotice(incoming()) &&
+                       incoming().institutionId == existing().institutionId &&
+                       (isSuperAdmin() ||
+                        isCampusAdmin(existing().institutionId) ||
+                        (isCampusStaffMember(existing().institutionId) &&
+                         'authorId' in existing() &&
+                         existing().authorId == request.auth.uid));
+      allow delete: if isSignedIn() && isValidId(noticeId) &&
+                       (isSuperAdmin() ||
+                        isCampusAdmin(existing().institutionId) ||
+                        (isCampusStaffMember(existing().institutionId) &&
+                         'authorId' in existing() &&
+                         existing().authorId == request.auth.uid));
+    }
+
+    // Connection Health Check test document
+    match /test/connection {
+      allow read: if true;
+    }
+  }
+}
